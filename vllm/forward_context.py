@@ -5,7 +5,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -13,9 +13,13 @@ import vllm.envs as envs
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.ubatch_utils import UBatchSlices
+
+if TYPE_CHECKING:
+    from vllm.distributed.afd_transfer.afd_connector import AFDConnectorBase
 
 logger = init_logger(__name__)
 
@@ -126,6 +130,26 @@ class DPMetadata:
 
 
 @dataclass
+class AFDMetadata:
+    """Metadata for AFD (Attention-FFN Disaggregation) communication,
+    threaded through the forward context so model layers can reach the
+    connector and per-stage token information."""
+    afd_tokens_start_loc: list[int]
+    afd_reqs_start_loc: list[int]
+    afd_stage_idx: int
+    afd_connector: "AFDConnectorBase"
+    afd_tokens_lens: list[int]  # padded lengths for tensor slicing
+    num_of_stages: int
+
+    input_ids_list: list[torch.Tensor] = field(default_factory=list)
+    positions_list: list[torch.Tensor] = field(default_factory=list)
+    inputs_embeds_list: list[torch.Tensor] = field(default_factory=list)
+    intermediate_tensors_list: list[IntermediateTensors] = field(default_factory=list)
+    attn_metadata_list: list[AttentionMetadata] = field(default_factory=list)
+    dp_metadata_list: list[DPMetadata] = field(default_factory=list)
+
+
+@dataclass
 class ForwardContext:
     # copy from vllm_config.compilation_config.static_forward_context
     no_compile_layers: dict[str, Any]
@@ -140,12 +164,15 @@ class ForwardContext:
     """
     # set dynamically for each forward pass
     dp_metadata: DPMetadata | None = None
+    afd_metadata: Optional["AFDMetadata"] = None
     # determine the cudagraph style at runtime to be FULL, PIECEWISE, or NONE.
     # by default NONE, no cudagraph is used.
     cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE
     batch_descriptor: BatchDescriptor | None = None
 
     ubatch_slices: UBatchSlices | None = None
+    ubatch_idx: int = 0
+    num_ubatches: int = 1
 
     # If True, bypass the compiled model call, e.g. by using .forward() directly
     skip_compiled: bool = False
@@ -179,6 +206,13 @@ class ForwardContext:
 
     additional_kwargs: dict[str, Any] = field(default_factory=dict)
 
+    # AFD connector communication stream / event (populated by ascend platform)
+    afd_comm_event: Optional[Any] = None
+    afd_comm_stream: Optional[Any] = None
+    # connector-specific scratch data (CAM / M2N), populated by ascend platform
+    cam_afdconnector_data: Optional[Any] = None
+    m2n_afdconnector_data: Optional[Any] = None
+
     def __post_init__(self):
         assert self.cudagraph_runtime_mode.is_valid_runtime_mode(), (
             f"Invalid cudagraph runtime mode: {self.cudagraph_runtime_mode}"
@@ -211,6 +245,7 @@ def create_forward_context(
     slot_mapping: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None = None,
     additional_kwargs: dict[str, Any] | None = None,
     skip_compiled: bool = False,
+    afd_metadata: AFDMetadata | None = None,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -228,6 +263,7 @@ def create_forward_context(
         ubatch_slices=ubatch_slices,
         skip_compiled=skip_compiled,
         additional_kwargs=additional_kwargs or {},
+        afd_metadata=afd_metadata,
     )
 
 
@@ -257,6 +293,7 @@ def set_forward_context(
     ubatch_slices: UBatchSlices | None = None,
     slot_mapping: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None = None,
     skip_compiled: bool = False,
+    afd_metadata: AFDMetadata | None = None,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -316,6 +353,7 @@ def set_forward_context(
         slot_mapping,
         additional_kwargs,
         skip_compiled,
+        afd_metadata,
     )
 
     try:

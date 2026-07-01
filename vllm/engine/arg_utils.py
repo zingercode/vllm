@@ -33,6 +33,7 @@ from typing_extensions import TypeIs
 
 import vllm.envs as envs
 from vllm.config import (
+    AFDConfig,
     AttentionConfig,
     CacheConfig,
     CompilationConfig,
@@ -656,6 +657,9 @@ class EngineArgs:
 
     ec_transfer_config: ECTransferConfig | None = None
     reasoning_config: ReasoningConfig = get_field(VllmConfig, "reasoning_config")
+
+    # AFD (Attention-FFN Disaggregation) config
+    afd_config: AFDConfig | None = None
 
     generation_config: str = ModelConfig.generation_config
     enable_sleep_mode: bool = ModelConfig.enable_sleep_mode
@@ -1494,6 +1498,7 @@ class EngineArgs:
         vllm_group.add_argument(
             "--weight-transfer-config", **vllm_kwargs["weight_transfer_config"]
         )
+        vllm_group.add_argument("--afd-config", **vllm_kwargs["afd_config"])
 
         # Other arguments
         parser.add_argument(
@@ -2247,6 +2252,7 @@ class EngineArgs:
             performance_mode=self.performance_mode,
             weight_transfer_config=self.weight_transfer_config,
             shutdown_timeout=self.shutdown_timeout,
+            afd_config=self.afd_config,
         )
 
         return config

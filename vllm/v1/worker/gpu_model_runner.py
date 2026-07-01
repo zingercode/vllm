@@ -45,11 +45,13 @@ from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
     get_tp_group,
+    get_world_group,
     graph_capture,
     is_global_first_rank,
     prepare_communication_buffer_for_model,
 )
 from vllm.forward_context import (
+    AFDMetadata,
     BatchDescriptor,
     set_forward_context,
 )
@@ -894,6 +896,24 @@ class GPUModelRunner(
                 self.max_num_reqs, dtype=torch.int32
             )
         self.layerwise_nvtx_hooks_registered = False
+
+        # init AFD config
+        self.afd_config = vllm_config.afd_config
+        if self.afd_config and self.afd_config.afd_role == "attention":
+            from vllm.distributed.afd_transfer.afd_connector import (
+                AFDConnectorFactory,
+            )
+
+            self.afd_connector = AFDConnectorFactory.create_connector(
+                get_world_group().rank,
+                get_world_group().local_rank,
+                vllm_config,
+            )
+            self.afd_connector.init_afd_connector()
+            self.num_stages = self.afd_config.num_afd_stages
+            logger.info("init afd_connector successfully")
+        else:
+            self.afd_connector = None
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -3951,6 +3971,44 @@ class GPUModelRunner(
         num_reqs = self.input_batch.num_reqs
         return bool(self.discard_request_mask.np[:num_reqs].all())
 
+    def _build_afd_metadata(
+        self, ubatch_slices: UBatchSlices | None, num_tokens_unpadded: int
+    ) -> AFDMetadata | None:
+        afd_metadata = None
+        if self.afd_config:
+            # For prefill, compute tokens per stage based on actual token
+            # counts
+            afd_tokens_start_loc = [0]
+            afd_tokens_lens = []
+            if ubatch_slices and len(ubatch_slices) > 1:
+                afd_tokens_start_loc = [
+                    ub.token_slice.start for ub in ubatch_slices
+                ]
+                afd_reqs_start_loc = [
+                    ub.request_slice.start for ub in ubatch_slices
+                ]
+                logger.info(
+                    "afd_tokens_start_loc: %s afd_reqs_start_loc: %s "
+                    "ubatch_slices: %s",
+                    afd_tokens_start_loc,
+                    afd_reqs_start_loc,
+                    ubatch_slices,
+                )
+                afd_tokens_lens = [ub.num_tokens for ub in ubatch_slices]
+            else:
+                afd_tokens_start_loc = [0]
+                afd_reqs_start_loc = [0]
+                afd_tokens_lens = [num_tokens_unpadded]
+            afd_metadata = AFDMetadata(
+                afd_tokens_start_loc=afd_tokens_start_loc,
+                afd_reqs_start_loc=afd_reqs_start_loc,
+                afd_stage_idx=0,
+                afd_connector=self.afd_connector,
+                afd_tokens_lens=afd_tokens_lens,
+                num_of_stages=len(ubatch_slices) if ubatch_slices else 1,
+            )
+        return afd_metadata
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -4210,6 +4268,9 @@ class GPUModelRunner(
         # When spec decode is enabled, defer connector finalization
         # (wait_for_save + clear metadata) until after draft model runs.
         defer_kv_connector_finalize = self.speculative_config is not None
+        afd_metadata = self._build_afd_metadata(
+            ubatch_slices_padded, num_tokens_unpadded
+        )
         with (
             set_forward_context(
                 attn_metadata,
@@ -4221,6 +4282,7 @@ class GPUModelRunner(
                 ubatch_slices=ubatch_slices_padded,
                 slot_mapping=slot_mappings,
                 skip_compiled=has_encoder_input,
+                afd_metadata=afd_metadata,
             ),
             record_function_or_nullcontext("gpu_model_runner: forward"),
             self.maybe_get_kv_connector_output(
@@ -7131,6 +7193,11 @@ class GPUModelRunner(
                     self.kv_sharing_fast_prefill_eligible_layers.add(layer_name)
                 else:
                     break
+
+    def initialize_afd_connector(self) -> None:
+        """Initialize AFD connector if available."""
+        if hasattr(self, "afd_connector") and self.afd_connector:
+            self.afd_connector.init_afd_connector()
 
     def initialize_kv_cache(
         self,

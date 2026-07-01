@@ -4,6 +4,7 @@
 
 import gc
 import os
+import threading
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import timedelta
@@ -310,7 +311,15 @@ class Worker(WorkerBase):
         init_workspace_manager(self.device, num_ubatches)
 
         # Construct the model runner
-        if self.use_v2_model_runner:
+        self.model_runner: GPUModelRunner
+        if (
+            self.vllm_config.afd_config
+            and self.vllm_config.afd_config.is_ffn_server
+        ):
+            from vllm.v1.worker.gpu_ffn_model_runner import GPUFFNModelRunner
+
+            self.model_runner = GPUFFNModelRunner(self.vllm_config, self.device)
+        elif self.use_v2_model_runner:
             from vllm.v1.worker.gpu.model_runner import (
                 GPUModelRunner as GPUModelRunnerV2,
             )
@@ -943,6 +952,52 @@ class Worker(WorkerBase):
     def check_health(self) -> None:
         # worker will always be healthy as long as it's running.
         return
+
+    def start_ffn_server_loop(self) -> None:
+        """Start FFN server loop for AFD FFN workers"""
+        if not (
+            self.vllm_config.afd_config
+            and self.vllm_config.afd_config.is_ffn_server
+        ):
+            return
+
+        self.model_runner.capture_model()
+        self.model_runner.initialize_afd_connector()
+
+        if self.profiler:
+            self.profiler.start()
+            for _ in range(1000):  # FIXME: hardcoded profiler iterations
+                self.model_runner.execute_model(scheduler_output=None)
+            torch.cuda.synchronize()  # Ensure GPU operations complete
+            self.profiler.stop()
+            print(self.profiler.key_averages().table(sort_by="self_cuda_time_total"))
+
+        self._ffn_shutdown_event = threading.Event()
+
+        def ffn_worker_loop():
+            # Set CUDA device for this thread (thread-local context)
+            torch.cuda.set_device(self.device)
+            logger.info("FFN worker loop started")
+
+            try:
+                while not self._ffn_shutdown_event.is_set():
+                    # Execute FFN computation
+                    self.model_runner.execute_model(scheduler_output=None)
+            except Exception as e:
+                logger.error("FFN worker loop error: %s", e)
+                raise
+
+        self._ffn_thread = threading.Thread(target=ffn_worker_loop, daemon=True)
+        self._ffn_thread.start()
+        logger.info("FFN server loop started in worker")
+
+    def stop_ffn_server_loop(self) -> None:
+        """Stop FFN server loop"""
+        if hasattr(self, "_ffn_shutdown_event"):
+            self._ffn_shutdown_event.set()
+            if hasattr(self, "_ffn_thread"):
+                self._ffn_thread.join(timeout=5)
+            logger.info("FFN server loop stopped")
 
     def save_sharded_state(
         self,
