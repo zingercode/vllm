@@ -1234,9 +1234,10 @@ def init_afd_process_group(
         store.set_timeout(timeout)
         store = PrefixStore(group_name, store)
 
-    pg_options_param_name = (
-        "backend_options" if str(torch.__version__) >= "2.6" else "pg_options"
-    )
+    # NOTE: pg_options / backend_options is intentionally omitted because
+    # vllm-ascend patches _new_process_group_helper at runtime and the patched
+    # version does not accept these keyword arguments.  The default value
+    # (None) is used instead.
     pg, _ = _new_process_group_helper(
         world_size,
         rank,
@@ -1244,7 +1245,6 @@ def init_afd_process_group(
         backend,
         store,
         group_name=group_name,
-        **{pg_options_param_name: pg_options},
         timeout=timeout,
     )
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
