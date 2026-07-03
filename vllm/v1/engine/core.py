@@ -1840,6 +1840,26 @@ class DPEngineCoreProc(EngineCoreProc):
 
     def run_busy_loop(self):
         """Core busy loop of the EngineCore for data parallel case."""
+        # AFD FFN server: skip DP busy loop, just start FFN server loop.
+        # This mirrors the AFD FFN branch in EngineCoreProc.run_busy_loop.
+        # Without this guard, DP mode + AFD FFN role falls through to the
+        # normal DP loop which accesses self.scheduler — an attribute that
+        # is intentionally not initialized for the FFN role (see
+        # EngineCoreProc.__init__), causing AttributeError.
+        if self.afd_config and self.afd_config.afd_role == "ffn":
+            logger.info("AFD FFN Server started, workers running...")
+            try:
+                # Tell workers to start FFN server loops (one-time call)
+                self.model_executor.collective_rpc("start_ffn_server_loop")
+
+                # Main thread waits without busy polling
+                shutdown_event = threading.Event()
+                shutdown_event.wait()  # Block until interrupted
+
+            except KeyboardInterrupt:
+                raise SystemExit
+
+            raise SystemExit
 
         # Loop until process is sent a SIGINT or SIGTERM
         while self._handle_shutdown():
