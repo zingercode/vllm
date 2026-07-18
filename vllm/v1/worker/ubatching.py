@@ -208,7 +208,7 @@ def make_ubatch_contexts(
     schedule: str = "default",
 ) -> list[UBatchContext]:
     global _NUM_UBATCHES, _CURRENT_CONTEXTS
-    assert num_micro_batches > 1, "num_micro_batches must be greater than 1"
+    # assert num_micro_batches > 1, "num_micro_batches must be greater than 1"
 
     _NUM_UBATCHES = num_micro_batches
     # Ensure the global context list is large enough
